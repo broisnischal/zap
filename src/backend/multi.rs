@@ -62,19 +62,10 @@ impl MultiBackend {
         let available = detect_available_package_managers();
         let mut backends = Vec::new();
 
-        println!("--> Detected {} available package managers: {}", 
-                 available.len(), 
-                 available.join(", "));
-
-        // Try to create each available backend
+        // Init quietly — a backend that fails to construct is simply skipped.
         for backend_id in available {
-            match create_backend_by_id(backend_id) {
-                Ok(backend) => {
-                    backends.push((backend_id.to_string(), backend));
-                }
-                Err(e) => {
-                    eprintln!("  --> Warning: Failed to initialize {} backend: {}", backend_id, e);
-                }
+            if let Ok(backend) = create_backend_by_id(backend_id) {
+                backends.push((backend_id.to_string(), backend));
             }
         }
 
@@ -82,13 +73,7 @@ impl MultiBackend {
             anyhow::bail!("No package managers could be initialized");
         }
 
-        println!("--> Initialized {} package managers", backends.len());
         Ok(Self { backends })
-    }
-
-    /// Get all backends
-    pub fn get_backends(&self) -> &[(String, Arc<dyn PackageManager>)] {
-        &self.backends
     }
 
     /// Get a specific backend by ID
@@ -158,8 +143,6 @@ impl MultiBackend {
     pub async fn install_auto(&self, package_names: Vec<String>) -> Result<Vec<InstallResult>> {
         let mut all_results = Vec::new();
         let mut packages_by_backend: HashMap<String, Vec<Package>> = HashMap::new();
-
-        println!("--> Searching across {} available package managers...", self.backends.len());
 
         // For each package, try to find it in appropriate backends
         for package_name in package_names {
@@ -277,7 +260,7 @@ impl MultiBackend {
                             }
                             
                             // Found it! Add to the appropriate backend's list
-                            println!("  --> Found '{}' in {}", package_name, backend_id);
+                            println!("{} {} {}", "→".magenta().bold(), package_name.cyan().bold(), format!("({})", backend_id).bright_black());
                             packages_by_backend
                                 .entry(backend_id.to_string())
                                 .or_insert_with(Vec::new)
@@ -345,17 +328,6 @@ impl MultiBackend {
         // Install packages grouped by backend
         for (backend_id, packages) in packages_by_backend {
             if let Some(backend) = self.get_backend(&backend_id) {
-                println!();
-                println!("--> Installing {} packages via {}:", 
-                         packages.len(), 
-                         backend.name().cyan().bold());
-                for pkg in &packages {
-                    println!("  {} {} {}", 
-                             "•".green(), 
-                             pkg.name.cyan().bold(), 
-                             pkg.version.green());
-                }
-                
                 match backend.install(&packages).await {
                     Ok(mut results) => {
                         // Check for failed installations and try fallback
