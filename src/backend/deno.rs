@@ -58,8 +58,11 @@ impl DenoBackend {
             }
         }
 
-        // Fallback: search via deno.land API
-        let search_url = format!("https://api.deno.land/x?query={}", query);
+        // Search via the deno.land/x registry API (apiland.deno.dev).
+        let search_url = format!(
+            "https://apiland.deno.dev/v2/modules?query={}&limit=25",
+            query
+        );
         if let Ok(response) = self.client.get(&search_url).send().await {
             if response.status().is_success() {
                 if let Ok(data) = response.json::<Value>().await {
@@ -69,7 +72,8 @@ impl DenoBackend {
                             if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
                                 packages.push(Package {
                                     name: name.to_string(),
-                                    version: item.get("version")
+                                    version: item.get("latest_version")
+                                        .or_else(|| item.get("version"))
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("latest")
                                         .to_string(),

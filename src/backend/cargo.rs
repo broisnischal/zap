@@ -34,10 +34,21 @@ struct CrateInfo {
     homepage: Option<String>,
     repository: Option<String>,
     downloads: Option<u64>,
-    #[serde(default)]
+    // crates.io's search endpoint sends these as `null` (not absent), which
+    // `#[serde(default)]` alone won't accept — coerce null to an empty vec.
+    #[serde(default, deserialize_with = "null_to_default")]
     keywords: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     categories: Vec<String>,
+}
+
+/// Deserialize a value that may be `null` into `T::default()`.
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl CargoBackend {
