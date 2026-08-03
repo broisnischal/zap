@@ -14,7 +14,7 @@ pub struct ReleaseInfo {
 
 pub async fn fetch_newer_release(current: &str) -> Result<Option<ReleaseInfo>> {
     let client = reqwest::Client::builder()
-        .user_agent("zap/0.1.0 (self-update)")
+        .user_agent(concat!("zap/", env!("CARGO_PKG_VERSION"), " (self-update)"))
         .connect_timeout(std::time::Duration::from_secs(2))
         .timeout(std::time::Duration::from_secs(4))
         .build()
