@@ -2,14 +2,19 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::process::{Command, Stdio};
+use tokio::sync::OnceCell;
 
 use super::{InstallResult, Package, PackageExtra, PackageManager};
 
 /// npm package manager backend for JavaScript/TypeScript packages
 pub struct NpmBackend {
     client: reqwest::Client,
+    /// Globally-installed package names, resolved once and reused. Populating
+    /// this shells out to `npm list -g`, which is far too slow to run on every
+    /// keystroke during live search.
+    installed: OnceCell<HashSet<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -48,6 +53,10 @@ struct NpmPublisher {
 
 #[derive(Debug, Deserialize)]
 struct NpmScore {
+    /// npm's combined quality+popularity+maintenance score (0.0–1.0). Unlike the
+    /// `detail.popularity` sub-field this varies meaningfully across results.
+    #[serde(rename = "final")]
+    final_score: Option<f64>,
     detail: Option<NpmScoreDetail>,
 }
 
@@ -69,7 +78,28 @@ impl NpmBackend {
             .build()
             .context("Failed to create HTTP client")?;
 
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            installed: OnceCell::new(),
+        })
+    }
+
+    /// Lazily resolve the set of globally-installed packages, off the async
+    /// executor, and cache it for the lifetime of the process.
+    async fn installed_set(&self) -> &HashSet<String> {
+        self.installed
+            .get_or_init(|| async {
+                tokio::task::spawn_blocking(|| {
+                    Self::global_dependencies()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(name, _)| name)
+                        .collect()
+                })
+                .await
+                .unwrap_or_default()
+            })
+            .await
     }
 
     fn npm_command() -> &'static str {
@@ -84,7 +114,7 @@ impl NpmBackend {
         let response = self
             .client
             .get("https://registry.npmjs.org/-/v1/search")
-            .query(&[("text", query), ("size", "25")])
+            .query(&[("text", query), ("size", "50")])
             .send()
             .await
             .context("Failed to query npm registry")?;
@@ -104,12 +134,18 @@ impl NpmBackend {
             .map(Self::package_from_search)
             .collect();
 
-        let installed = Self::global_dependencies()?
-            .into_iter()
-            .collect::<HashMap<_, _>>();
-
-        for pkg in &mut packages {
-            pkg.installed = installed.contains_key(&pkg.name);
+        // Bound the (possibly slow) `npm list -g` so the first live search isn't
+        // held hostage by it. If it isn't ready in time, results still show now
+        // and installed badges fill in on a later keystroke once cached.
+        if let Ok(installed) = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            self.installed_set(),
+        )
+        .await
+        {
+            for pkg in &mut packages {
+                pkg.installed = installed.contains(&pkg.name);
+            }
         }
 
         Ok(packages)
@@ -118,7 +154,7 @@ impl NpmBackend {
     fn package_from_search(object: NpmSearchObject) -> Package {
         let popularity = object
             .score
-            .and_then(|s| s.detail.and_then(|d| d.popularity))
+            .and_then(|s| s.final_score.or_else(|| s.detail.and_then(|d| d.popularity)))
             .unwrap_or(0.0)
             * 100.0;
 
