@@ -42,10 +42,10 @@ impl DockerhubBackend {
 
     async fn search_dockerhub(&self, query: &str) -> Result<Vec<Package>> {
         // Docker Hub v2 search API
-        let url = "https://hub.docker.com/v2/search/repositories";
+        let url = "https://hub.docker.com/v2/search/repositories/";
         let response = self.client
             .get(url)
-            .query(&[("q", query), ("page_size", "25")])
+            .query(&[("query", query), ("page_size", "25")])
             .send()
             .await;
 
