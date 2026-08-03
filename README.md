@@ -121,10 +121,11 @@ cargo install --path . --force
 # Install packages directly (uses auto-detected backend)
 zap package1 package2 package3
 
-# Install from a specific backend
-zap -b flatpak package1
-zap -b pip numpy pandas
-zap -b cargo ripgrep
+# Install from a specific backend — the first word can be any backend name
+zap flatpak install package1
+zap pip install numpy pandas
+zap npm install typescript eslint
+zap brew install wget          # same as: zap -b brew install wget
 ```
 
 ### Interactive Mode
@@ -132,16 +133,20 @@ zap -b cargo ripgrep
 # Start interactive live search
 zap
 
-# Interactive mode with specific backend
-zap -b aur
+# Interactive mode on a specific backend
+zap aur
+zap npm
+zap cargo
 ```
 
 In interactive mode:
 - **Autocomplete suggestions**: Popular developer tools (tmux, vim, git, etc.) are shown when the search is empty
 - Type to search (minimum 2 characters for backend search)
-- `Space` - Select/deselect package
-- `Enter` - Install selected packages
-- `Up/Down` - Navigate
+- `Space` / `Tab` - Select/deselect package (Shift+Tab selects upward)
+- `Ctrl+A` - Select all / deselect all
+- `Enter` - Install selected packages (or the highlighted one)
+- `Up/Down` / `Ctrl+K/J` - Navigate · `PgUp/PgDn` `Home/End` - Jump
+- `Ctrl+W` / `Ctrl+Backspace` - Delete word · `Ctrl+U` - Clear query
 - `Esc` - Quit
 
 ### Developer Tools Autocomplete
@@ -222,17 +227,18 @@ zap -b npm list
 ### Language Package Managers
 ```bash
 # Search npm interactively
-zap -b npm
+zap npm
 
 # Install npm packages directly
-zap -b npm install typescript eslint
+zap npm install typescript eslint
 
-# Live search PyPI packages
-zap -b pip
+# Search crates.io / Docker Hub
+zap cargo search clap
+zap docker search nginx
 
 # Fetch detailed info from pip/npm
-zap -b pip info numpy
-zap -b npm info react
+zap pip info numpy
+zap npm info react
 ```
 
 Use `zap search -I <term>` with `-b npm` or `-b pip` for fuzzy selection inside those ecosystems.
