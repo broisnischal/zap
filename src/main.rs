@@ -1,5 +1,6 @@
 mod backend;
 mod devtools;
+mod search;
 mod ui;
 mod update;
 
@@ -7,7 +8,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use colored::Colorize;
 use crossterm::{
-    event::{self, Event},
+    event::{Event, EventStream, KeyEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -55,7 +56,26 @@ enum BackendChoice {
 #[command(author = "nees")]
 // Use the crate version from Cargo.toml so binaries and releases stay in sync
 #[command(version = env!("CARGO_PKG_VERSION"))]
-#[command(about = "Fast cross-platform package manager", long_about = None)]
+#[command(about = "Fast cross-platform package manager")]
+#[command(long_about = "zap ⚡ — one interface for every package manager.
+
+Run `zap` with no arguments for live, non-blocking interactive search on your
+system's package manager. A leading backend name selects a registry, so
+`zap brew install wget` works for every backend (same as -b brew).
+
+EXAMPLES:
+  zap                          Live interactive search (auto-detected backend)
+  zap npm                      Live search of the npm registry
+  zap search ripgrep           Search and print results
+  zap cargo search clap        Search crates.io
+  zap install ripgrep          Install (auto-detects the right manager)
+  zap brew install wget        Install via a specific manager
+  zap managers                 List package managers available here
+
+BACKENDS:
+  system:    apt aur brew dnf pacman pkg zypper winget scoop choco
+  universal: flatpak snap
+  language:  cargo go pip npm deno pub")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -64,7 +84,7 @@ struct Cli {
     #[arg(short = 'y', long, global = true)]
     yes: bool,
 
-    /// Select specific package manager backend
+    /// Registry to search/install from (e.g. npm, cargo, brew); default auto-detects
     #[arg(short, long, value_enum, default_value = "auto", global = true)]
     backend: BackendChoice,
 
@@ -133,76 +153,17 @@ enum Commands {
     #[command(subcommand)]
     Zsh(ZshCommands),
 
-    /// npm package manager commands
-    #[command(subcommand)]
-    Npm(NpmCommands),
-
-    /// pip package manager commands
-    #[command(subcommand)]
-    Pip(PipCommands),
-
-    /// cargo package manager commands
-    #[command(subcommand)]
-    Cargo(CargoCommands),
-
-    /// go package manager commands
-    #[command(subcommand)]
-    Go(GoCommands),
-
-    /// Docker Hub commands
-    #[command(subcommand)]
-    Docker(DockerCommands),
-}
-
-#[derive(Subcommand)]
-enum NpmCommands {
-    /// Install npm packages
-    Install {
-        /// Package names to install
-        #[arg(required = true)]
-        packages: Vec<String>,
+    /// Run a Docker container (dockerhub backend)
+    Run {
+        /// Image name to run
+        image: String,
+        /// Container name (optional)
+        #[arg(short, long)]
+        name: Option<String>,
+        /// Additional docker run arguments
+        #[arg(trailing_var_arg = true)]
+        args: Vec<String>,
     },
-    /// Search npm packages
-    Search {
-        /// Search query
-        query: String,
-    },
-    /// List installed npm packages
-    List,
-}
-
-#[derive(Subcommand)]
-enum PipCommands {
-    /// Install pip packages
-    Install {
-        /// Package names to install
-        #[arg(required = true)]
-        packages: Vec<String>,
-    },
-    /// Search pip packages
-    Search {
-        /// Search query
-        query: String,
-    },
-    /// List installed pip packages
-    List,
-}
-
-#[derive(Subcommand)]
-enum CargoCommands {
-    /// Install cargo packages
-    Install {
-        /// Package names to install
-        #[arg(required = true)]
-        packages: Vec<String>,
-    },
-    /// Search cargo packages
-    Search {
-        /// Search query
-        query: String,
-    },
-    /// List installed cargo packages
-    List,
 }
 
 #[derive(Subcommand)]
@@ -222,76 +183,54 @@ enum ZshCommands {
     },
 }
 
-#[derive(Subcommand)]
-enum GoCommands {
-    /// Install go packages
-    Install {
-        /// Package names to install
-        #[arg(required = true)]
-        packages: Vec<String>,
-    },
-    /// Search go packages
-    Search {
-        /// Search query
-        query: String,
-    },
-    /// List installed go packages
-    List,
-}
-
-#[derive(Subcommand)]
-enum DockerCommands {
-    /// Install (pull) Docker images
-    Install {
-        /// Image names to pull
-        #[arg(required = true)]
-        images: Vec<String>,
-    },
-    /// Search Docker Hub images
-    Search {
-        /// Search query
-        query: String,
-    },
-    /// List pulled Docker images
-    List,
-    /// Run a Docker container
-    Run {
-        /// Image name to run
-        image: String,
-        /// Container name (optional)
-        #[arg(short, long)]
-        name: Option<String>,
-        /// Additional docker run arguments
-        #[arg(trailing_var_arg = true)]
-        args: Vec<String>,
-    },
+/// Backend names accepted as a leading shorthand: `zap brew install wget`
+/// becomes `zap -b brew install wget`, so every backend gets the same CLI
+/// (`zap <backend>` alone opens interactive search on that backend).
+fn rewrite_backend_shorthand(mut args: Vec<String>) -> Vec<String> {
+    const BACKENDS: &[&str] = &[
+        "apt", "aur", "brew", "winget", "scoop", "choco", "dnf", "pacman", "pkg", "zypper",
+        "flatpak", "snap", "cargo", "go", "pip", "npm", "deno", "pub", "dockerhub", "docker",
+    ];
+    if let Some(first) = args.get(1) {
+        if BACKENDS.contains(&first.as_str()) {
+            let backend = if first == "docker" { "dockerhub" } else { first.as_str() };
+            args.splice(1..2, ["-b".to_string(), backend.to_string()]);
+        }
+    }
+    args
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(rewrite_backend_shorthand(std::env::args().collect()));
     backend::bootstrap::set_auto_approve(cli.yes);
 
     // Detect the system and create appropriate backend (only if needed)
     let system = detect_system();
-    
-    // Some commands don't need a backend at all
-    let needs_backend = !matches!(
-        cli.command.as_ref(),
-        Some(Commands::Zsh(ZshCommands::Plugins))
-            | Some(Commands::System)
-            | Some(Commands::Managers)
-            | Some(Commands::SelfUpdate)
-            | Some(Commands::DevTools)
-    );
-    
-    let pm: Arc<dyn PackageManager> = if needs_backend {
-        create_backend(&system, cli.backend)?
+
+    // Multi-backend auto-detection handles direct installs without a fixed backend.
+    let using_multi_backend = matches!(cli.backend, BackendChoice::Auto)
+        && (matches!(cli.command.as_ref(), Some(Commands::Install { .. }))
+            || (cli.command.is_none() && !cli.packages.is_empty()));
+
+    // Some commands don't need a backend at all; don't fail constructing one
+    // (e.g. `zap managers` must work even if the auto backend is unavailable).
+    let needs_backend = !using_multi_backend
+        && !matches!(
+            cli.command.as_ref(),
+            Some(Commands::Zsh(_))
+                | Some(Commands::Managers)
+                | Some(Commands::SelfUpdate)
+                | Some(Commands::DevTools)
+                | Some(Commands::Run { .. })
+        );
+
+    let pm: Option<Arc<dyn PackageManager>> = if needs_backend {
+        Some(create_backend(&system, cli.backend)?)
     } else {
-        // Create a dummy backend for commands that don't need it
-        create_backend(&system, cli.backend)?
+        None
     };
-    
+
     // Determine if we'll need sudo for this operation
     // Install, Update, Interactive mode, and direct package installation require sudo
     let needs_sudo_for_operation = matches!(
@@ -308,31 +247,25 @@ async fn main() -> Result<()> {
         sudo::ensure_password()?;
     }
 
-    // Only print backend info if we're not using multi-backend for install and we need a backend
-    let using_multi_backend = matches!(cli.backend, BackendChoice::Auto)
-        && matches!(cli.command.as_ref(), Some(Commands::Install { .. }) | None);
-    
-    // Don't show backend message for commands that don't need it
-    if needs_backend {
-        if !using_multi_backend {
-            print_info(&format!(
-                "Detected: {} (using {})",
-                format!("{:?}", system).cyan(),
-                pm.name().green()
-            ));
-        } else {
-            print_info(&format!(
-                "Detected: {} (using multi-backend auto-detection)",
-                format!("{:?}", system).cyan()
-            ));
-        }
-    }
+    // Are we about to hand the terminal to the full-screen TUI? If so, print no
+    // preamble and skip the network update-check — both would either be wiped by
+    // the alternate screen or (worse) delay it while stray keystrokes leak to the
+    // shell, which looks like "nothing happens".
+    let entering_tui = cli.packages.is_empty()
+        && matches!(
+            cli.command.as_ref(),
+            None | Some(Commands::Interactive) | Some(Commands::Search { interactive: true, .. })
+        );
 
+    // Check for a newer zap at most once a day, never before the TUI, and never
+    // in the way of the actual command.
     let self_update_requested = matches!(cli.command.as_ref(), Some(Commands::SelfUpdate));
-    if std::env::var("ZAP_DISABLE_UPDATE_CHECK").is_err() && !self_update_requested {
-        if let Err(err) = maybe_notify_update().await {
-            print_warning(&format!("Skipping update check: {}", err));
-        }
+    if std::env::var("ZAP_DISABLE_UPDATE_CHECK").is_err()
+        && !self_update_requested
+        && !entering_tui
+        && update_check_is_due()
+    {
+        let _ = maybe_notify_update().await;
     }
 
     match cli.command {
@@ -341,6 +274,7 @@ async fn main() -> Result<()> {
             info,
             interactive,
         }) => {
+            let pm = pm.expect("backend");
             let packages = search_packages(&pm, &query, info).await?;
 
             if interactive && !packages.is_empty() {
@@ -354,28 +288,27 @@ async fn main() -> Result<()> {
         }
 
         Some(Commands::Install { packages }) => {
-            // Use multi-backend for auto-detection when backend is Auto
-            if matches!(cli.backend, BackendChoice::Auto) {
-                install_packages_multi(packages).await?;
-            } else {
-                install_packages(&pm, packages).await?;
+            // Explicit -b installs via that backend; Auto detects per package.
+            match pm {
+                Some(pm) => install_packages(&pm, packages).await?,
+                None => install_packages_multi(packages).await?,
             }
         }
 
         Some(Commands::Info { package }) => {
-            show_package_info(&pm, &package).await?;
+            show_package_info(&pm.expect("backend"), &package).await?;
         }
 
         Some(Commands::Interactive) => {
-            interactive_mode(&pm).await?;
+            interactive_mode(&pm.expect("backend")).await?;
         }
 
         Some(Commands::Update) => {
-            update_packages(&pm).await?;
+            update_packages(&pm.expect("backend")).await?;
         }
 
         Some(Commands::System) => {
-            show_system_info(&system, &pm);
+            show_system_info(&system, &pm.expect("backend"));
         }
 
         Some(Commands::Managers) => {
@@ -383,7 +316,7 @@ async fn main() -> Result<()> {
         }
 
         Some(Commands::List) => {
-            list_installed_packages(&pm)?;
+            list_installed_packages(&pm.expect("backend"))?;
         }
 
         Some(Commands::SelfUpdate) => {
@@ -394,54 +327,54 @@ async fn main() -> Result<()> {
             show_devtools();
         }
 
-        Some(Commands::Npm(cmd)) => {
-            let npm_pm: Arc<dyn PackageManager> = Arc::new(backend::npm::NpmBackend::new()?);
-            handle_npm_command(cmd, &npm_pm).await?;
-        }
-
-        Some(Commands::Pip(cmd)) => {
-            let pip_pm: Arc<dyn PackageManager> = Arc::new(backend::pip::PipBackend::new()?);
-            handle_pip_command(cmd, &pip_pm).await?;
-        }
-
-        Some(Commands::Cargo(cmd)) => {
-            let cargo_pm: Arc<dyn PackageManager> = Arc::new(backend::cargo::CargoBackend::new()?);
-            handle_cargo_command(cmd, &cargo_pm).await?;
-        }
-
-        Some(Commands::Go(cmd)) => {
-            let go_pm: Arc<dyn PackageManager> = Arc::new(backend::go::GoBackend::new()?);
-            handle_go_command(cmd, &go_pm).await?;
-        }
-
-        Some(Commands::Docker(cmd)) => {
-            let docker_pm: Arc<dyn PackageManager> = Arc::new(backend::dockerhub::DockerhubBackend::new()?);
-            handle_docker_command(cmd, &docker_pm).await?;
+        Some(Commands::Run { image, name, args }) => {
+            let docker = backend::dockerhub::DockerhubBackend::new()?;
+            print_info(&format!("Running container from image: {}...", image.cyan()));
+            if docker.run_container(&image, name.as_deref(), &args).await? {
+                print_success(&format!("Container started from {}", image));
+            } else {
+                print_error("Failed to start container");
+            }
         }
 
         Some(Commands::Zsh(cmd)) => {
-            // For Plugins command, we don't need a backend
-            if matches!(cmd, ZshCommands::Plugins) {
-                handle_zsh_command(cmd, &pm).await?;
-            } else {
-                let zsh_pm: Arc<dyn PackageManager> = Arc::new(backend::zsh::ZshBackend::new()?);
-                handle_zsh_command(cmd, &zsh_pm).await?;
-            }
+            let zsh_pm: Arc<dyn PackageManager> = Arc::new(backend::zsh::ZshBackend::new()?);
+            handle_zsh_command(cmd, &zsh_pm).await?;
         }
 
         None => {
             // If packages provided directly, install them
             if !cli.packages.is_empty() {
-                // Always use multi-backend for auto-detection when packages are provided directly
-                install_packages_multi(cli.packages).await?;
+                match pm {
+                    Some(pm) => install_packages(&pm, cli.packages).await?,
+                    None => install_packages_multi(cli.packages).await?,
+                }
             } else {
-                // Default to interactive mode
-                interactive_mode(&pm).await?;
+                interactive_mode(&pm.expect("backend")).await?;
             }
         }
     }
 
     Ok(())
+}
+
+/// True at most once per 24h — tracked by the mtime of a stamp file, so a slow
+/// GitHub round-trip doesn't tax every single invocation.
+fn update_check_is_due() -> bool {
+    let Ok(home) = std::env::var("HOME") else { return false };
+    let stamp = std::path::Path::new(&home).join(".cache/zap/update-check");
+    let fresh = std::fs::metadata(&stamp)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().map_or(true, |age| age < Duration::from_secs(24 * 60 * 60)))
+        .unwrap_or(false);
+    if fresh {
+        return false;
+    }
+    if let Some(dir) = stamp.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&stamp, b"");
+    true
 }
 
 fn create_backend(system: &System, choice: BackendChoice) -> Result<Arc<dyn PackageManager>> {
@@ -709,7 +642,7 @@ async fn search_packages(
 ) -> Result<Vec<Package>> {
     print_info(&format!("Searching for '{}'...", query.cyan()));
 
-    let packages = pm.search(query).await?;
+    let packages = search::rank(query, pm.search(query).await?);
 
     if packages.is_empty() {
         print_warning(&format!("No packages found for '{}'", query));
@@ -731,12 +664,7 @@ async fn install_packages(pm: &Arc<dyn PackageManager>, package_names: Vec<Strin
         return Ok(());
     }
 
-    print_info(&format!(
-        "Fetching info for {} packages...",
-        package_names.len()
-    ));
-
-    // Get package info
+    // Resolve names to full package records (AUR needs the metadata to build).
     let refs: Vec<&str> = package_names.iter().map(|s| s.as_str()).collect();
     let packages = pm.info(&refs).await?;
 
@@ -757,19 +685,14 @@ async fn install_packages(pm: &Arc<dyn PackageManager>, package_names: Vec<Strin
 }
 
 async fn install_selected(pm: &Arc<dyn PackageManager>, packages: Vec<Package>) -> Result<()> {
-    println!();
-    println!("Packages to install:");
-    for pkg in &packages {
-        let status = if pkg.installed { " (reinstall)" } else { "" };
-        println!(
-            "  {} {} {}{}",
-            "-->".green(),
-            pkg.name.cyan().bold(),
-            pkg.version.green(),
-            status.bright_black()
-        );
-    }
-    println!();
+    let names: Vec<String> = packages
+        .iter()
+        .map(|p| {
+            let tag = if p.installed { " (reinstall)" } else { "" };
+            format!("{} {}{}", p.name.cyan().bold(), p.version.green(), tag.bright_black())
+        })
+        .collect();
+    println!("{} installing {}", "→".magenta().bold(), names.join(", "));
 
     let results = pm.install(&packages).await?;
     print_install_summary(&results);
@@ -789,82 +712,111 @@ async fn show_package_info(pm: &Arc<dyn PackageManager>, package: &str) -> Resul
     Ok(())
 }
 
+/// Live, non-blocking interactive search.
+///
+/// `pm.search()` never runs on the render loop: each debounced query is spawned
+/// as its own task and its ranked results are delivered over a channel. The
+/// debounce is a real deadline (`sleep_until`), so a search fires exactly once
+/// the user pauses — and a result is applied only if it is newer than what's on
+/// screen *and* still matches the current query, so slow responses for old
+/// prefixes can never clobber what you're typing now.
 async fn interactive_mode(pm: &Arc<dyn PackageManager>) -> Result<()> {
+    use futures::StreamExt;
+    use tokio::sync::mpsc;
+    use tokio::time::{sleep_until, Instant};
+
     enable_raw_mode()?;
     let mut stdout = stdout();
     execute!(stdout, EnterAlternateScreen)?;
-
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
 
     let mut searcher = LiveSearcher::new(pm.name());
-    let mut last_search_time = std::time::Instant::now();
-    let search_delay = Duration::from_millis(300);
+    searcher.show_suggestions(devtools::DevTools::to_packages(devtools::DevTools::popular()));
 
-    // Show popular dev tools when starting
-    let suggestions = devtools::DevTools::to_packages(devtools::DevTools::popular());
-    searcher.set_suggestions(suggestions);
+    type SearchMsg = (u64, String, std::result::Result<Vec<Package>, String>);
+    let (tx, mut rx) = mpsc::unbounded_channel::<SearchMsg>();
+    let mut events = EventStream::new();
+    // Only animates the spinner; searches are fired by the debounce deadline.
+    let mut tick = tokio::time::interval(Duration::from_millis(80));
 
-    let result: Result<Option<Vec<Package>>> = async {
-        loop {
-            terminal.draw(|f| searcher.render(f))?;
+    let debounce = Duration::from_millis(150);
+    let mut launched: u64 = 0; // id of the most recent query dispatched
+    let mut applied: u64 = 0; // id of the newest results shown
+    let mut deadline: Option<Instant> = None; // when the pending query fires
 
-            let query = searcher.get_query().to_string();
+    let selection: Option<Vec<Package>> = loop {
+        terminal.draw(|f| searcher.render(f))?;
 
-            // Show suggestions if query is empty
-            if query.is_empty() {
-                if !searcher.has_suggestions() {
-                    let suggestions = devtools::DevTools::to_packages(devtools::DevTools::popular());
-                    searcher.set_suggestions(suggestions);
+        tokio::select! {
+            maybe_event = events.next() => {
+                let Some(Ok(Event::Key(key))) = maybe_event else { continue };
+                if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                    continue; // ignore key-release events (Windows)
                 }
-            } else if query.len() == 1 {
-                // For single character, show devtools suggestions
-                if !searcher.has_results() {
-                    let suggestions = devtools::DevTools::to_packages(devtools::DevTools::search(&query));
-                    searcher.set_suggestions(suggestions);
+                let before = searcher.get_query().to_string();
+                let action = searcher.handle_key(key);
+                match action {
+                    Some(SearchAction::Quit) => break None,
+                    Some(SearchAction::Install(pkgs)) => break Some(pkgs),
+                    None => {}
                 }
-            }
-
-            // Check if we need to search (for queries >= 2 chars)
-            if searcher.needs_search() && last_search_time.elapsed() >= search_delay {
-                searcher.set_loading(true);
-                searcher.mark_searched();
-
-                // Do the search - this will return top 10 results for auto-suggestions
-                let results = pm.search(&query).await?;
-                // Limit to top 10 for auto-suggestions
-                let limited_results: Vec<Package> = results.into_iter().take(10).collect();
-                searcher.set_results(limited_results);
-                last_search_time = std::time::Instant::now();
-            }
-
-            if event::poll(Duration::from_millis(50))? {
-                if let Event::Key(key) = event::read()? {
-                    match searcher.handle_key(key) {
-                        Some(SearchAction::Quit) => {
-                            return Ok(None);
-                        }
-                        Some(SearchAction::Install(packages)) => {
-                            return Ok(Some(packages));
-                        }
-                        None => {
-                            last_search_time = std::time::Instant::now();
-                        }
+                let after = searcher.get_query().to_string();
+                if after != before {
+                    if after.len() >= 2 {
+                        deadline = Some(Instant::now() + debounce);
+                        searcher.set_loading(true);
+                    } else {
+                        deadline = None;
+                        searcher.set_loading(false);
+                        let sugg = if after.is_empty() {
+                            devtools::DevTools::popular()
+                        } else {
+                            devtools::DevTools::search(&after)
+                        };
+                        searcher.show_suggestions(devtools::DevTools::to_packages(sugg));
                     }
                 }
             }
+            Some((gen, query, res)) = rx.recv() => {
+                if gen > applied && query == searcher.get_query() {
+                    applied = gen;
+                    match res {
+                        Ok(pkgs) => searcher.set_results(pkgs),
+                        Err(err) => searcher.set_error(err),
+                    }
+                }
+                if gen == launched && deadline.is_none() {
+                    searcher.set_loading(false);
+                }
+            }
+            _ = tick.tick(), if searcher.is_loading() => {
+                searcher.tick_spinner();
+            }
+            _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                deadline = None;
+                launched += 1;
+                let gen = launched;
+                let query = searcher.get_query().to_string();
+                let pm = Arc::clone(pm);
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let res = pm
+                        .search(&query)
+                        .await
+                        .map(|pkgs| search::rank(&query, pkgs))
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send((gen, query, res));
+                });
+            }
         }
-    }
-    .await;
+    };
 
-    // Restore terminal
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
 
-    // Handle result
-    if let Some(packages) = result? {
+    if let Some(packages) = selection {
         if !packages.is_empty() {
-            install_selected(&pm, packages).await?;
+            install_selected(pm, packages).await?;
         }
     }
 
@@ -909,124 +861,13 @@ async fn install_packages_multi(package_names: Vec<String>) -> Result<()> {
         return Ok(());
     }
 
-    print_info(&format!(
-        "Detecting package types and searching across all available package managers..."
-    ));
-
     let multi = MultiBackend::new()
         .context("Failed to initialize multi-backend. Make sure at least one package manager is available.")?;
-    
-    let backend_count = multi.get_backends().len();
-    let backend_names: Vec<String> = multi.get_backends()
-        .iter()
-        .map(|(id, _)| id.clone())
-        .collect();
-    
-    print_info(&format!(
-        "Searching in {} package managers: {}",
-        backend_count,
-        backend_names.join(", ")
-    ));
 
     let results = multi.install_auto(package_names).await?;
 
     print_install_summary(&results);
 
-    Ok(())
-}
-
-/// Handle npm subcommands
-async fn handle_npm_command(cmd: NpmCommands, pm: &Arc<dyn PackageManager>) -> Result<()> {
-    match cmd {
-        NpmCommands::Install { packages } => {
-            install_packages(pm, packages).await?;
-        }
-        NpmCommands::Search { query } => {
-            let _packages = search_packages(pm, &query, false).await?;
-        }
-        NpmCommands::List => {
-            list_installed_packages(pm)?;
-        }
-    }
-    Ok(())
-}
-
-/// Handle pip subcommands
-async fn handle_pip_command(cmd: PipCommands, pm: &Arc<dyn PackageManager>) -> Result<()> {
-    match cmd {
-        PipCommands::Install { packages } => {
-            install_packages(pm, packages).await?;
-        }
-        PipCommands::Search { query } => {
-            let _packages = search_packages(pm, &query, false).await?;
-        }
-        PipCommands::List => {
-            list_installed_packages(pm)?;
-        }
-    }
-    Ok(())
-}
-
-/// Handle cargo subcommands
-async fn handle_cargo_command(cmd: CargoCommands, pm: &Arc<dyn PackageManager>) -> Result<()> {
-    match cmd {
-        CargoCommands::Install { packages } => {
-            install_packages(pm, packages).await?;
-        }
-        CargoCommands::Search { query } => {
-            let _packages = search_packages(pm, &query, false).await?;
-        }
-        CargoCommands::List => {
-            list_installed_packages(pm)?;
-        }
-    }
-    Ok(())
-}
-
-/// Handle go subcommands
-async fn handle_go_command(cmd: GoCommands, pm: &Arc<dyn PackageManager>) -> Result<()> {
-    match cmd {
-        GoCommands::Install { packages } => {
-            install_packages(pm, packages).await?;
-        }
-        GoCommands::Search { query } => {
-            let _packages = search_packages(pm, &query, false).await?;
-        }
-        GoCommands::List => {
-            list_installed_packages(pm)?;
-        }
-    }
-    Ok(())
-}
-
-/// Handle docker subcommands
-async fn handle_docker_command(cmd: DockerCommands, pm: &Arc<dyn PackageManager>) -> Result<()> {
-    match cmd {
-        DockerCommands::Install { images } => {
-            install_packages(pm, images).await?;
-        }
-        DockerCommands::Search { query } => {
-            let _packages = search_packages(pm, &query, false).await?;
-        }
-        DockerCommands::List => {
-            list_installed_packages(pm)?;
-        }
-        DockerCommands::Run { image, name, args } => {
-            // Get the dockerhub backend to access run_container method
-            use backend::dockerhub::DockerhubBackend;
-            if let Ok(docker_backend) = DockerhubBackend::new() {
-                print_info(&format!("Running container from image: {}...", image.cyan()));
-                let success = docker_backend.run_container(&image, name.as_deref(), &args).await?;
-                if success {
-                    print_success(&format!("Container started successfully from {}", image));
-                } else {
-                    print_error("Failed to start container");
-                }
-            } else {
-                print_error("Failed to initialize Docker backend");
-            }
-        }
-    }
     Ok(())
 }
 
